@@ -11,7 +11,7 @@ import {
   sanitizeRemoteState,
   toLocalMs,
   type RemoteAlertState,
-} from './alertLogic';
+} from './alertLogic.js';
 
 // Tunisia (UTC+1) → JS timezone offset is -60.
 const TN_OFFSET = -60;

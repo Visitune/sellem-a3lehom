@@ -1,5 +1,5 @@
 import { get, list, put } from '@vercel/blob';
-import type { RemoteAlertState } from './alertLogic';
+import type { RemoteAlertState } from './alertLogic.js';
 
 const PREFIX = 'sellem-state/';
 const STATE_FILE = 'state.json';

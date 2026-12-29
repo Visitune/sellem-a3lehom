@@ -1,4 +1,4 @@
-import type { AlertEmail } from './alertLogic';
+import type { AlertEmail } from './alertLogic.js';
 
 /**
  * Send an alert e-mail through the Resend HTTP API (no SDK needed).

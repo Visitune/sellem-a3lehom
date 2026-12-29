@@ -3,9 +3,9 @@ import {
   alertDueOn,
   buildAlertEmail,
   parseEmails,
-} from '../server/lib/alertLogic';
-import { readState, writeState } from '../server/lib/blobStore';
-import { sendAlertEmail } from '../server/lib/resend';
+} from '../server/lib/alertLogic.js';
+import { readState, writeState } from '../server/lib/blobStore.js';
+import { sendAlertEmail } from '../server/lib/resend.js';
 
 /**
  * GET /api/alert-cron

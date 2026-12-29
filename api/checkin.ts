@@ -1,6 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { mergeStates, sanitizeRemoteState } from '../server/lib/alertLogic';
-import { readState, writeState } from '../server/lib/blobStore';
+import { mergeStates, sanitizeRemoteState } from '../server/lib/alertLogic.js';
+import { readState, writeState } from '../server/lib/blobStore.js';
 
 /**
  * POST /api/checkin
