@@ -34,9 +34,12 @@ export default async function handler(
   const now = Date.now();
 
   // Read → decide → claim. A stale read makes the conditional claim fail, so
-  // retry once with a fresh read: either the state really was claimed by a
-  // concurrent tick (→ not due anymore) or our ETag was outdated (→ retry
-  // succeeds). Never sends twice: the claim happens BEFORE the send.
+  // wait for the Blob edge to catch up and retry with a fresh read: either
+  // the state really was claimed by a concurrent tick (→ not due anymore) or
+  // our ETag was outdated (→ retry succeeds). Never sends twice: the claim
+  // happens BEFORE the send.
+  const ATTEMPTS = 3;
+  const RETRY_DELAY_MS = 2_000;
   let claimed = false;
   let claimEtag: string | null = null;
   let dueOn: string | null = null;
@@ -45,7 +48,7 @@ export default async function handler(
   let state;
   let lastAlertAt: string | null = null;
 
-  for (let attempt = 0; attempt < 2 && !claimed; attempt++) {
+  for (let attempt = 0; attempt < ATTEMPTS && !claimed; attempt++) {
     let snap;
     try {
       snap = await readStateSnapshot();
@@ -76,7 +79,11 @@ export default async function handler(
       );
       claimed = true;
     } catch (err) {
-      if (attempt === 0) continue; // stale ETag → fresh read and retry
+      if (attempt < ATTEMPTS - 1) {
+        // Likely a stale ETag: give the edge a moment, then re-read/re-claim.
+        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+        continue;
+      }
       console.error('alert cron: claim failed (already claimed?)', err);
       res.status(200).json({ ok: true, skipped: 'claim_conflict' });
       return;
