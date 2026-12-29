@@ -64,6 +64,9 @@ export async function writeState(state: RemoteAlertState): Promise<void> {
     access: 'public',
     allowOverwrite: true,
     contentType: 'application/json',
+    // Default is a 30-day CDN cache: a cron tick right after a write could
+    // then read a stale state and send a duplicate alert.
+    cacheControlSeconds: 0,
     token: token(),
   });
 }
