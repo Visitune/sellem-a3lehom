@@ -1,8 +1,7 @@
 {
   "crons": [
-    {
-      "path": "/api/alert-cron",
-      "schedule": "15 8-22 * * *"
-    }
+    { "path": "/api/alert-cron", "schedule": "5 13 * * *" },
+    { "path": "/api/alert-cron", "schedule": "5 18 * * *" },
+    { "path": "/api/alert-cron", "schedule": "5 22 * * *" }
   ]
 }
