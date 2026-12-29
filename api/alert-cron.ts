@@ -4,7 +4,7 @@ import {
   buildAlertEmail,
   parseEmails,
 } from '../server/lib/alertLogic.js';
-import { readState, writeState } from '../server/lib/blobStore.js';
+import { readStateSnapshot, writeState } from '../server/lib/blobStore.js';
 import { sendAlertEmail } from '../server/lib/resend.js';
 
 /**
@@ -33,20 +33,21 @@ export default async function handler(
 
   const now = Date.now();
 
-  let state;
+  let snap;
   try {
-    state = await readState();
+    snap = await readStateSnapshot();
   } catch (err) {
     console.error('alert cron: storage read failed', err);
     res.status(500).json({ error: 'storage_failure' });
     return;
   }
 
-  if (!state) {
+  if (!snap) {
     res.status(200).json({ ok: true, skipped: 'no_state' });
     return;
   }
 
+  const state = snap.state;
   const dueOn = alertDueOn(state, now);
   if (!dueOn) {
     res.status(200).json({ ok: true, skipped: 'not_due', lastAlertAt: state.lastAlertAt });
@@ -62,19 +63,35 @@ export default async function handler(
     return;
   }
 
-  const result = await sendAlertEmail(recipients, email);
-  if (!result.ok) {
-    console.error('alert cron: send failed', result.error);
-    res.status(500).json({ error: 'email_failure' });
+  // Claim the alert BEFORE sending, with a compare-and-swap on the ETag: a
+  // concurrent tick (or a stale read) can no longer send a duplicate. If the
+  // claim fails, someone else owns this alert → do not send.
+  let claimEtag: string | null = null;
+  try {
+    claimEtag = await writeState(
+      { ...state, lastAlertAt: dueOn, updatedAt: new Date().toISOString() },
+      { ifMatch: snap.etag ?? undefined }
+    );
+  } catch (err) {
+    console.error('alert cron: claim failed (already claimed?)', err);
+    res.status(200).json({ ok: true, skipped: 'claim_conflict' });
     return;
   }
 
-  // Mark as sent only after a successful delivery, so a transient failure
-  // is retried on the next cron tick.
-  try {
-    await writeState({ ...state, lastAlertAt: dueOn, updatedAt: new Date().toISOString() });
-  } catch (err) {
-    console.error('alert cron: storage write failed', err);
+  const result = await sendAlertEmail(recipients, email);
+  if (!result.ok) {
+    console.error('alert cron: send failed', result.error);
+    // Release the claim so the next tick retries the delivery.
+    try {
+      await writeState(
+        { ...state, updatedAt: new Date().toISOString() },
+        { ifMatch: claimEtag ?? undefined }
+      );
+    } catch (err) {
+      console.error('alert cron: claim release failed', err);
+    }
+    res.status(500).json({ error: 'email_failure' });
+    return;
   }
 
   res.status(200).json({ ok: true, alerted: dueOn, recipients: recipients.length });

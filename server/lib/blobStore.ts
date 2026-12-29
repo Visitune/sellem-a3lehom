@@ -24,24 +24,40 @@ export function stateUrlFromToken(t: string): string | null {
   return `https://${m[1]}.public.blob.vercel-storage.com/${PREFIX}${STATE_FILE}`;
 }
 
-/** Read the stored alert state, or null when none exists yet. */
-export async function readState(): Promise<RemoteAlertState | null> {
+export interface StateSnapshot {
+  state: RemoteAlertState;
+  /** ETag of the read — used for compare-and-swap writes (`ifMatch`). */
+  etag: string | null;
+}
+
+async function parseGet(
+  res: Awaited<ReturnType<typeof get>>
+): Promise<StateSnapshot | null> {
+  if (!res || !res.stream) return null;
+  const text = await new Response(res.stream).text();
+  try {
+    return { state: JSON.parse(text) as RemoteAlertState, etag: res.blob.etag ?? null };
+  } catch {
+    return null;
+  }
+}
+
+/** Read the stored alert state with its ETag, or null when none exists yet. */
+export async function readStateSnapshot(): Promise<StateSnapshot | null> {
   const t = token();
 
   try {
     const direct = stateUrlFromToken(t);
     if (direct) {
       const res = await get(direct, { access: 'public', useCache: false, token: t });
-      if (res) {
-        const text = await new Response(res.stream).text();
-        return JSON.parse(text) as RemoteAlertState;
-      }
-      // null → fall through to the list() fallback below
+      const snap = await parseGet(res);
+      if (snap) return snap;
+      if (res === null) return null; // 404: no state yet
+      // Corrupt content → fall through to the list() fallback below.
     }
   } catch (err) {
     if (err instanceof BlobNotFoundError) return null;
-    if (err instanceof SyntaxError) return null;
-    // Unexpected token format: fall back to listing below.
+    // Unexpected error: fall back to listing below.
   }
 
   try {
@@ -49,24 +65,42 @@ export async function readState(): Promise<RemoteAlertState | null> {
     const url = found.blobs[0]?.url;
     if (!url) return null;
     const res = await get(url, { access: 'public', useCache: false, token: t });
-    if (!res) return null;
-    const text = await new Response(res.stream).text();
-    return JSON.parse(text) as RemoteAlertState;
+    const snap = await parseGet(res);
+    if (snap && !snap.etag) snap.etag = found.blobs[0].etag ?? null;
+    return snap;
   } catch (err) {
-    if (err instanceof SyntaxError) return null;
+    if (err instanceof BlobNotFoundError) return null;
     throw err;
   }
 }
 
-/** Overwrite the stored alert state (single JSON document). */
-export async function writeState(state: RemoteAlertState): Promise<void> {
-  await put(`${PREFIX}${STATE_FILE}`, JSON.stringify(state), {
+/** Read the stored alert state, or null when none exists yet. */
+export async function readState(): Promise<RemoteAlertState | null> {
+  return (await readStateSnapshot())?.state ?? null;
+}
+
+/**
+ * Overwrite the stored alert state (single JSON document).
+ *
+ * - `cacheControlMaxAge: 60` (the minimum allowed): the default is a 30-day
+ *   CDN cache, which made reads intermittently stale — a cron tick right
+ *   after a write could then miss `lastAlertAt` and send a duplicate alert.
+ * - `ifMatch`: compare-and-swap. Pass the ETag from `readStateSnapshot()` to
+ *   claim the state atomically; the write fails if someone changed it since.
+ *
+ * @returns the new ETag (for a subsequent conditional write).
+ */
+export async function writeState(
+  state: RemoteAlertState,
+  opts: { ifMatch?: string } = {}
+): Promise<string | null> {
+  const res = await put(`${PREFIX}${STATE_FILE}`, JSON.stringify(state), {
     access: 'public',
-    allowOverwrite: true,
+    // `ifMatch` implies allowOverwrite; passing both is invalid.
+    ...(opts.ifMatch ? { ifMatch: opts.ifMatch } : { allowOverwrite: true }),
     contentType: 'application/json',
-    // Default is a 30-day CDN cache: a cron tick right after a write could
-    // then read a stale state and send a duplicate alert.
-    cacheControlSeconds: 0,
+    cacheControlMaxAge: 60,
     token: token(),
   });
+  return res.etag ?? null;
 }
