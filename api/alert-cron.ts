@@ -33,29 +33,61 @@ export default async function handler(
 
   const now = Date.now();
 
-  let snap;
-  try {
-    snap = await readStateSnapshot();
-  } catch (err) {
-    console.error('alert cron: storage read failed', err);
-    res.status(500).json({ error: 'storage_failure' });
-    return;
+  // Read → decide → claim. A stale read makes the conditional claim fail, so
+  // retry once with a fresh read: either the state really was claimed by a
+  // concurrent tick (→ not due anymore) or our ETag was outdated (→ retry
+  // succeeds). Never sends twice: the claim happens BEFORE the send.
+  let claimed = false;
+  let claimEtag: string | null = null;
+  let dueOn: string | null = null;
+  let email: ReturnType<typeof buildAlertEmail> = null;
+  let recipients: string[] = [];
+  let state;
+  let lastAlertAt: string | null = null;
+
+  for (let attempt = 0; attempt < 2 && !claimed; attempt++) {
+    let snap;
+    try {
+      snap = await readStateSnapshot();
+    } catch (err) {
+      console.error('alert cron: storage read failed', err);
+      res.status(500).json({ error: 'storage_failure' });
+      return;
+    }
+
+    if (!snap) {
+      res.status(200).json({ ok: true, skipped: 'no_state' });
+      return;
+    }
+
+    state = snap.state;
+    lastAlertAt = state.lastAlertAt;
+    dueOn = alertDueOn(state, now);
+    if (!dueOn) break;
+
+    email = buildAlertEmail(state, now);
+    recipients = parseEmails(state.familyEmails);
+    if (!email || recipients.length === 0) break;
+
+    try {
+      claimEtag = await writeState(
+        { ...state, lastAlertAt: dueOn, updatedAt: new Date().toISOString() },
+        { ifMatch: snap.etag ?? undefined }
+      );
+      claimed = true;
+    } catch (err) {
+      if (attempt === 0) continue; // stale ETag → fresh read and retry
+      console.error('alert cron: claim failed (already claimed?)', err);
+      res.status(200).json({ ok: true, skipped: 'claim_conflict' });
+      return;
+    }
   }
 
-  if (!snap) {
-    res.status(200).json({ ok: true, skipped: 'no_state' });
-    return;
-  }
-
-  const state = snap.state;
-  const dueOn = alertDueOn(state, now);
   if (!dueOn) {
-    res.status(200).json({ ok: true, skipped: 'not_due', lastAlertAt: state.lastAlertAt });
+    res.status(200).json({ ok: true, skipped: 'not_due', lastAlertAt });
     return;
   }
 
-  const email = buildAlertEmail(state, now);
-  const recipients = parseEmails(state.familyEmails);
   if (!email || recipients.length === 0) {
     // No recipients configured: record the attempt anyway so we do not spam
     // the log on every tick, but do not mark the alert as sent.
@@ -63,17 +95,7 @@ export default async function handler(
     return;
   }
 
-  // Claim the alert BEFORE sending, with a compare-and-swap on the ETag: a
-  // concurrent tick (or a stale read) can no longer send a duplicate. If the
-  // claim fails, someone else owns this alert → do not send.
-  let claimEtag: string | null = null;
-  try {
-    claimEtag = await writeState(
-      { ...state, lastAlertAt: dueOn, updatedAt: new Date().toISOString() },
-      { ifMatch: snap.etag ?? undefined }
-    );
-  } catch (err) {
-    console.error('alert cron: claim failed (already claimed?)', err);
+  if (!claimed || !state) {
     res.status(200).json({ ok: true, skipped: 'claim_conflict' });
     return;
   }
@@ -81,7 +103,8 @@ export default async function handler(
   const result = await sendAlertEmail(recipients, email);
   if (!result.ok) {
     console.error('alert cron: send failed', result.error);
-    // Release the claim so the next tick retries the delivery.
+    // Release the claim (conditional on our own claim's ETag, so a check-in
+    // arriving in the meantime is not clobbered) so the next tick retries.
     try {
       await writeState(
         { ...state, updatedAt: new Date().toISOString() },
